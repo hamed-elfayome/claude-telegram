@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:#0b0d12}
+body{width:1280px;height:600px;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Helvetica Neue",sans-serif;
+  color:#e8eaf0;overflow:hidden;position:relative}
+.glow{position:absolute;inset:0;
+  background:radial-gradient(520px 380px at 78% 50%,rgba(42,171,238,.16),transparent 70%),
+             radial-gradient(520px 420px at 14% 30%,rgba(217,119,87,.14),transparent 70%)}
+.grid{position:absolute;inset:0;opacity:.35;
+  background-image:linear-gradient(rgba(255,255,255,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.035) 1px,transparent 1px);
+  background-size:32px 32px;mask-image:linear-gradient(90deg,#000 0%,transparent 75%)}
+.left{position:absolute;left:84px;top:118px;width:560px}
+.kicker{font:600 13px/1 "SF Mono",Menlo,monospace;letter-spacing:.14em;color:#d97757;text-transform:uppercase;
+  display:flex;align-items:center;gap:10px}
+.kicker i{display:inline-block;width:8px;height:8px;border-radius:50%;background:#d97757;box-shadow:0 0 12px #d97757}
+h1{font-size:64px;line-height:1.02;letter-spacing:-.035em;font-weight:800;margin-top:22px;color:#fff}
+h1 em{font-style:normal;background:linear-gradient(90deg,#d97757,#f0a37c 45%,#2aabee);-webkit-background-clip:text;color:transparent}
+p.sub{margin-top:22px;font-size:19px;line-height:1.5;color:#a9b0bf;max-width:520px}
+.cmd{margin-top:34px;display:inline-flex;align-items:center;gap:14px;background:#141823;border:1px solid #262c3b;border-radius:12px;
+  padding:14px 18px;font:15px "SF Mono",Menlo,monospace;color:#cfd5e2}
+.cmd b{color:#d97757;font-weight:500}
+.cmd span{color:#5d6577}
+/* phone */
+.phone{position:absolute;right:120px;top:40px;width:330px;height:620px;border-radius:46px;background:#05060a;
+  border:1px solid #2a3040;box-shadow:0 40px 120px rgba(0,0,0,.6),inset 0 0 0 7px #11141c;padding:22px 16px}
+.notch{width:110px;height:26px;border-radius:14px;background:#000;margin:0 auto 14px}
+.head{display:flex;align-items:center;gap:10px;padding:0 6px 12px;border-bottom:1px solid #1b1f2b}
+.av{width:32px;height:32px;border-radius:50%;background:linear-gradient(135deg,#d97757,#b5583b);display:grid;place-items:center;
+  font:700 14px -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;color:#fff}
+.who b{display:block;font-size:14px;color:#fff}.who small{font-size:11px;color:#4caf7d}
+.msgs{padding-top:12px;display:flex;flex-direction:column;gap:9px}
+.b{background:#182131;border-radius:14px 14px 14px 4px;padding:9px 11px;font-size:12px;line-height:1.45;max-width:94%}
+.me{align-self:flex-end;background:#2b5278;border-radius:14px 14px 4px 14px;color:#fff;font-size:12.5px}
+.term{background:#0d1017;border:1px solid #222838;border-radius:8px;padding:7px 8px;font:10px/1.35 "SF Mono",Menlo,monospace;color:#c8cdd8;margin-top:5px}
+.term .o{color:#d97757}.term .g{color:#8fbf7a}.term .d{color:#5d6577}
+.keys{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-top:6px}
+.keys div{background:#22304a;border-radius:6px;text-align:center;font-size:10.5px;padding:5px 0;color:#d6e4ff}
+.act div{font:10.5px/1.6 "SF Mono",Menlo,monospace;color:#c8cdd8}
+.act .h{font:600 12px -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;color:#fff;margin-bottom:2px}
+.ok{color:#6fcf97}.run{color:#f2c94c}
+.foot{margin-top:6px;font:9.5px "SF Mono",Menlo,monospace;color:#7d8596;background:#11151e;border-radius:5px;padding:3px 6px;display:inline-block}
+</style>
+<div class="glow"></div><div class="grid"></div>
+<div class="left">
+  <div class="kicker"><i></i>Claude Code · Telegram <span style="margin-left:6px;padding:4px 9px;border:1px solid #f2c94c;border-radius:999px;color:#f2c94c;font-size:11px;letter-spacing:.12em">BETA</span></div>
+  <h1>Your terminal,<br><em>in your pocket.</em></h1>
+  <p class="sub">Not just a remote session: the live terminal, any key, every slash command, and new sessions in any folder. Every tool call shows up as it happens, on your own bot.</p>
+  <div class="cmd"><span>$</span> <b>ctg setup</b> <span># guided, about 2 minutes</span></div>
+</div>
+<div class="phone">
+  <div class="notch"></div>
+  <div class="head"><div class="av">C</div><div class="who"><b>Claude</b><small>● working</small></div></div>
+  <div class="msgs">
+    <div class="b me">/screen</div>
+    <div class="b">🖥 <b>C1</b> · live
+      <div class="term"><span class="o">⏺</span> Update(src/app.swift)<br>&nbsp;&nbsp;<span class="g">+ guard let token else { return }</span><br>
+      <span class="d">Do you want to make this edit?</span><br><span class="o">❯ 1. Yes</span><br>&nbsp;&nbsp;2. No</div>
+      <div class="keys"><div>⎋ Esc</div><div>↑</div><div>↓</div><div>⏎ Enter</div></div>
+    </div>
+    <div class="b act"><div class="h">⚙️ Working · 0:42 · 3 tools</div>
+      <div><span class="ok">✓</span> Bash git status</div><div><span class="ok">✓</span> Edit src/app.swift</div>
+      <div><span class="run">⏳</span> Bash swift test</div>
+    </div>
+    <div class="b">All <b>42 tests</b> pass and the fix is committed. Open a pull request?<br>
+      <span class="foot">C1 · Opus 5.5 · ctx 12% · 5h 18%</span></div>
+  </div>
+</div>
