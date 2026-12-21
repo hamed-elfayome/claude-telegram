@@ -185,6 +185,15 @@ ctg uninstall [--purge]
 
 `ct` runs Claude normally, so your terminal's own features (Warp blocks, native scrolling and selection) keep working. Sessions started with `ct --tmux` or from the phone (`/new`) run in tmux: they keep running when you close the window and stay reachable from your phone. `ctg open` brings them back. Inside a session, `Ctrl+]` then `d` leaves it running in the background. tmux uses `Ctrl+]` here because Claude Code uses `Ctrl+B`.
 
+## Voice notes (optional)
+
+```bash
+ctg voice on      # one time: installs whisper.cpp and downloads a ~550 MB speech model
+ctg voice off     # turn it off (add --purge to delete the model)
+```
+
+Send a voice note to your bot: it is transcribed on your Mac, the transcript appears under your note, and Claude gets it as text. Nothing is uploaded. Works best in English; other languages work, dialects less so. Off by default.
+
 ## How it works
 
 ```mermaid

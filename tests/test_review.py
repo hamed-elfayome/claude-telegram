@@ -110,3 +110,13 @@ class Highlight(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Voice(unittest.TestCase):
+    def test_off_without_model(self):
+        import stt
+        os.environ.pop('CTG_STT_MODEL', None)
+        if not stt.model():
+            self.assertFalse(stt.available())
+            self.assertIn('ctg voice on', stt.why_unavailable())
+        self.assertTrue(stt.MODEL_URL.endswith(stt.MODEL_FILE))

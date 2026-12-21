@@ -3,6 +3,13 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.0-beta.3] - 2026-12-21
+
+### Added
+- Optional voice notes: `ctg voice on` installs whisper.cpp and downloads Whisper large-v3-turbo (~550 MB, one
+  time); voice notes are then transcribed on the Mac and sent to Claude as text, with the transcript shown under
+  the note. `ctg voice off [--purge]`, `/voice` on the phone, and a line in `ctg doctor`. Off by default.
+
 ## [1.0.0-beta.2] - 2026-12-21
 
 ### Added

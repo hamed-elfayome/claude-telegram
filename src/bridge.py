@@ -22,6 +22,7 @@ os.chmod(BASE, 0o700)
 import render                           # noqa: E402
 import gitview                          # noqa: E402
 import pages                            # noqa: E402
+import stt                              # noqa: E402
 from tgapi import TG, esc, utf16_len    # noqa: E402
 
 CONFIG = BASE / 'config.json'
@@ -83,6 +84,7 @@ cfg.setdefault('default_mode', 'ask')      # ask | auto | full   (headless bot s
 cfg.setdefault('show_tools', True)
 cfg.setdefault('mirror', 'on')             # on = sessions you are using from Telegram | all | off
 cfg.setdefault('images', 'auto')           # auto = wide tables / long docs as images | text | image
+cfg.setdefault('voice', 'off')              # `ctg voice on` turns on local transcription
 cfg.setdefault('footer', 'on')             # compact status bar under Claude's messages
 save(CONFIG, cfg)
 
@@ -1657,6 +1659,7 @@ Any other `/command` (`/compact`, `/model`, `/clear`, `/context`…) runs in the
 `@C2 message` — send to a session without switching
 
 **Images** (rendered on the Mac, no extra tokens)
+Voice notes are transcribed on the Mac (Whisper) and sent as text · /voice `on|off`
 /diff `[work|branch|last]` — review code changes: file list, coloured diffs, pages, PDF, .patch
 /shot — the terminal as an image · /mac `[2|file]` — screenshot of the Mac screen
 /images `auto|text|image` — auto turns wide tables and long documents into images (📝 Text button keeps the text)
@@ -1669,7 +1672,7 @@ Any other `/command` (`/compact`, `/model`, `/clear`, `/context`…) runs in the
 **Files**: send photos/files (saved to the bridge inbox, path passed to Claude) · /get `path`"""
 
 LIVE_OWN = {'start', 'help', 'sessions', 'use', 'new', 'bot', 'local', 'attach', 'get', 'tools', 'mirror', 'screen',
-            'diff', 'review', 'changes',
+            'diff', 'review', 'changes', 'voice',
             'type', 'kb', 'esc', 'keys', 'kill', 'stop', 'pair', 'status', 'shot', 'mac', 'images', 'footer'}
 
 
@@ -1847,6 +1850,13 @@ def handle_command(chat, text):
         else:
             idn = ident_for(cfg['default_cwd'])
         review_open(chat, idn['cwd'], scope, idn)
+    elif cmd == 'voice':
+        if a1 in ('on', 'off'):
+            cfg['voice'] = a1; save(CONFIG, cfg)
+        st_ = 'ready' if stt.available() else f'not ready: {stt.why_unavailable()}'
+        tg.send_html(chat, f'<b>Voice notes</b> · transcription <b>{esc(cfg["voice"])}</b>\n'
+                           f'<code>Whisper {os.path.basename(stt.model() or "-")} · {esc(st_)}</code>\n'
+                           '/voice on · /voice off')
     elif cmd == 'shot':
         pid, t = live_target(chat, a1)
         if not t:
@@ -1983,6 +1993,38 @@ def download_file(file_id, fname):
     return str(dest)
 
 
+def transcribe_voice(chat, msg, path):
+    """Voice note -> text with local Whisper. Shows the transcript under the voice note.
+    Returns the text, '' when nothing was said, or None when transcription is unavailable/failed."""
+    if not stt.available():
+        log('voice: stt unavailable:', stt.why_unavailable())
+        return None
+    stop = threading.Event()
+
+    def busy():
+        while not stop.is_set():
+            tg.call('sendChatAction', http_timeout=10, chat_id=chat, action='typing')
+            stop.wait(4)
+    threading.Thread(target=busy, daemon=True).start()
+    try:
+        r = stt.transcribe(path)
+    except Exception as e:
+        log('voice: transcription failed:', e)
+        tg.send_html(chat, f'<b>Voice</b> · could not transcribe: {esc(str(e)[:200])}\nSending the audio file instead.',
+                     reply_to_message_id=msg['message_id'])
+        return None
+    finally:
+        stop.set()
+    secs = int(round(r['seconds']))
+    meta = f"{secs // 60}:{secs % 60:02d} · {r['language']} · {r['took']:.1f}s"
+    if not r['text']:
+        tg.send_html(chat, f'<b>Voice</b> · {meta}\n<i>No speech detected.</i>', reply_to_message_id=msg['message_id'])
+        return ''
+    tg.send_html(chat, f'<b>Voice</b> · <code>{esc(meta)}</code>\n<blockquote expandable>{esc(r["text"])}</blockquote>',
+                 reply_to_message_id=msg['message_id'], disable_notification='true')
+    return r['text']
+
+
 def media(msg):
     if msg.get('photo'):
         return msg['photo'][-1]['file_id'], f'photo_{msg["message_id"]}.jpg'
@@ -2033,6 +2075,15 @@ def handle_message(msg, edited=False):
             fpath = download_file(fid, fname)
         except Exception as e:
             tg.send(chat, f'Could not download the file: {e}'); return
+    voice = bool(msg.get('voice') or msg.get('audio') or msg.get('video_note'))
+    spoken = None
+    if fpath and voice and cfg.get('voice', 'on') == 'on':
+        spoken = transcribe_voice(chat, msg, fpath)
+        if spoken == '':
+            return                                  # no speech: nothing to send
+        if spoken:
+            text = (text + '\n\n' if text else '') + spoken
+            fpath = None
     if name.startswith('live:'):
         pid = name[5:]
         t = live_conns.get(pid, {}).get('t')
@@ -2046,12 +2097,15 @@ def handle_message(msg, edited=False):
             return
         if not text and not fpath:
             return
+        body = f'[Voice message, automatic transcript: it may contain errors, so follow the meaning]\n{text}' if spoken else (text or '(file attached)')
         if not to_live(pid, {'type': 'message', 'chat_id': chat, 'message_id': msg['message_id'], 'edited': edited,
-                             'text': text or '(file attached)', 'file': fpath}):
+                             'text': body, 'file': fpath}):
             tg.send(chat, '⚠️ That live session is no longer connected. /sessions')
         return
     if fpath:
         text = (text + '\n\n' if text else '') + f'[The user sent a file from Telegram, saved at: {fpath}]'
+    if spoken:
+        text = f'[Voice message, automatic transcript: it may contain errors, so follow the meaning]\n{text}'
     if not text:
         return
     if edited:

@@ -6,6 +6,7 @@
   ctg open [name]        list / re-open sessions still running in the background
   ctg status | start | stop | restart | logs [-f]
   ctg pair               pair a (new) Telegram account
+  ctg voice on|off       optional: transcribe Telegram voice notes on this Mac (~550 MB download)
   ctg doctor             check everything
   ctg uninstall [--purge]
   ctg version
@@ -15,7 +16,7 @@ import getpass, json, os, platform, re, subprocess, sys, time, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import paths  # noqa: E402
 
-VERSION = '1.0.0-beta.2'
+VERSION = '1.0.0-beta.3'
 STATE = paths.STATE
 PLIST = paths.HOME / 'Library' / 'LaunchAgents' / f'{paths.LABEL}.plist'
 DOMAIN = f'gui/{os.getuid()}'
@@ -417,6 +418,11 @@ def cmd_doctor(args):
         ok('Telegram account paired')
     else:
         bad('No Telegram account paired', 'ctg pair'); fails += 1
+    import stt
+    if load_config().get('voice') == 'on':
+        (ok if stt.available() else warn)('Voice notes on' + ('' if stt.available() else f' but {stt.why_unavailable()}'))
+    else:
+        say(f'  {D}·{X} Voice notes off (optional: ctg voice on)')
     if rc_installed() or run(['/bin/sh', '-c', 'command -v ct']).stdout.strip():
         ok('`ct` shortcut')
     else:
@@ -452,9 +458,66 @@ def cmd_uninstall(args):
     say('Done. If you installed with Homebrew: brew uninstall claude-telegram')
 
 
+def _download(url, dest):
+    tmp = str(dest) + '.part'
+    with urllib.request.urlopen(url, timeout=60) as r, open(tmp, 'wb') as out:
+        total = int(r.headers.get('Content-Length') or 0)
+        done = 0
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            if total and TTY:
+                print(f'\r  downloading {done * 100 // total:3d}%  ({done >> 20} / {total >> 20} MB)', end='', flush=True)
+    if TTY:
+        print()
+    os.replace(tmp, dest)
+
+
+def cmd_voice(args):
+    import stt
+    action = args[0] if args else 'status'
+    cfg = load_config()
+    if action == 'on':
+        brew = paths.find('brew')
+        missing = [n for n, f in (('whisper-cpp', stt.whisper), ('ffmpeg', stt.ffmpeg)) if not f()]
+        if missing:
+            if not brew:
+                die(f'Please install {" and ".join(missing)} first (Homebrew: brew install {" ".join(missing)}).')
+            say(f'Installing {" and ".join(missing)} with Homebrew…')
+            if run([brew, 'install', *missing]).returncode != 0:
+                die('Homebrew install failed. Try: brew install ' + ' '.join(missing))
+        if not stt.model():
+            stt.MODEL_DIR.mkdir(parents=True, exist_ok=True)
+            say('Downloading the speech model (Whisper large-v3-turbo, ~550 MB, one time)…')
+            try:
+                _download(stt.MODEL_URL, stt.MODEL_DIR / stt.MODEL_FILE)
+            except Exception as e:
+                die(f'Download failed: {e}')
+        cfg['voice'] = 'on'
+        save_config(cfg)
+        run(['launchctl', 'kickstart', '-k', f'{DOMAIN}/{paths.LABEL}'])
+        ok('Voice notes on: send one to your bot. It is transcribed on this Mac and sent to Claude as text.')
+    elif action == 'off':
+        cfg['voice'] = 'off'
+        save_config(cfg)
+        run(['launchctl', 'kickstart', '-k', f'{DOMAIN}/{paths.LABEL}'])
+        if '--purge' in args and stt.MODEL_DIR.exists():
+            import shutil
+            shutil.rmtree(stt.MODEL_DIR, ignore_errors=True)
+            ok('Voice notes off, speech model deleted')
+        else:
+            ok('Voice notes off' + (f'  {D}(model kept; `ctg voice off --purge` deletes it){X}' if stt.model() else ''))
+    else:
+        state_ = cfg.get('voice', 'off')
+        say(f'voice notes: {state_}' + ('' if stt.available() else f'  ({stt.why_unavailable()})'))
+
+
 COMMANDS = {'setup': cmd_setup, 'run': cmd_run, 'open': cmd_open, 'status': cmd_status, 'start': cmd_start,
             'stop': cmd_stop, 'restart': cmd_restart, 'logs': cmd_logs, 'pair': cmd_pair, 'doctor': cmd_doctor,
-            'uninstall': cmd_uninstall}
+            'uninstall': cmd_uninstall, 'voice': cmd_voice}
 
 
 def main():
