@@ -20,6 +20,8 @@ BASE = paths.STATE
 BASE.mkdir(parents=True, exist_ok=True)
 os.chmod(BASE, 0o700)
 import render                           # noqa: E402
+import gitview                          # noqa: E402
+import pages                            # noqa: E402
 from tgapi import TG, esc, utf16_len    # noqa: E402
 
 CONFIG = BASE / 'config.json'
@@ -161,6 +163,25 @@ def tool_label(name):
 HIDDEN_TOOLS = re.compile(r'mcp__tgbridge__|^(TodoWrite|ToolSearch)$')
 
 
+def perm_html(idn, tool, body, preview, inp=None):
+    """Structured permission request: header, what, then the exact command / change, highlighted."""
+    inp = inp or {}
+    out = head_html(idn) + f'\n<b>Permission needed</b> · <code>{esc(tool or "?")}</code>'
+    if body:
+        out += '\n' + esc(body[:600])
+    if tool in ('Edit', 'MultiEdit') and inp.get('file_path'):
+        out += f"\n<code>{esc(inp['file_path'].replace(str(HOME), '~'))}</code>"
+        edits = inp.get('edits') or [inp]
+        diff = '\n'.join('\n'.join('-' + l for l in (e.get('old_string') or '').split('\n')) + '\n' +
+                         '\n'.join('+' + l for l in (e.get('new_string') or '').split('\n')) for e in edits)
+        return out + f'\n<pre><code class="language-diff">{esc(diff[:3000])}</code></pre>'
+    if preview:
+        lang = 'bash' if tool == 'Bash' else ''
+        cls = f' class="language-{lang}"' if lang else ''
+        out += f'\n<pre><code{cls}>{esc(preview[:3000])}</code></pre>'
+    return out
+
+
 def permission_text(tool, inp):
     if tool == 'Bash':
         return inp.get('command', '')
@@ -212,13 +233,13 @@ def short_label(pid):
     return f"C{c['n']}" if c and len(live_conns) > 1 else ''
 
 
-def status_footer(sid, label=''):
+def status_footer(sid, label='', show_branch=True):
     """One-line status bar. compact: [C2 ·] [branch ·] model · ctx% · 5h% [· week% if high] [· mode if notable]
     full (/footer full): everything, like the terminal status line."""
     style = cfg.get('footer', 'on')
     if style == 'off' or not sid:
         return None
-    hit = _foot_cache.get((sid, label))
+    hit = _foot_cache.get((sid, label, show_branch))
     if hit and time.time() - hit[0] < 3:
         return hit[1]
     model = effort = branch = mode = None
@@ -252,7 +273,7 @@ def status_footer(sid, label=''):
                 break
     full = style == 'full'
     parts = [label] if label else []
-    if branch and branch != 'HEAD' and (full or branch not in ('main', 'master')):
+    if show_branch and branch and branch != 'HEAD' and (full or branch not in ('main', 'master')):
         parts.append('⎇ ' + branch)
     if model:
         parts.append(pretty_model(model) + (f' {effort[:3]}' if effort and full else ''))
@@ -271,7 +292,7 @@ def status_footer(sid, label=''):
     if MODE_SHORT.get(mode or '') and (full or mode in ('plan', 'bypassPermissions', 'acceptEdits')):
         parts.append(MODE_SHORT[mode])
     out = ' · '.join(parts) or None
-    _foot_cache[(sid, label)] = (time.time(), out)
+    _foot_cache[(sid, label, show_branch)] = (time.time(), out)
     return out
 
 
@@ -283,16 +304,70 @@ def live_sid(pid):
     return registry(pid).get('sessionId') or live_conns.get(pid, {}).get('info', {}).get('session_id')
 
 
-# ---------------- smart sending: text, or programmatic images when they read better ----------------
-text_store = {}       # token -> markdown (the "📝 Text" button on images)
+# ---------------- session identity: project · branch · colour (one dot, then typography) ----------------
+_ident_cache = {}
+
+
+def ident_for(cwd, n=None, tag=''):
+    key = (cwd, n, tag)
+    hit = _ident_cache.get(key)
+    if hit and time.time() - hit[0] < 15:
+        return hit[1]
+    info = gitview.repo_info(cwd) if cwd and os.path.isdir(cwd) else None
+    proj = info['name'] if info else (os.path.basename((cwd or '').rstrip('/')) or 'Claude')
+    d = {'n': n, 'tag': tag, 'project': proj, 'branch': info['branch'] if info else '', 'cwd': cwd,
+         'root': info['root'] if info else cwd, 'acc': pages.accent(n or 1), 'dot': pages.dot(n or 1)}
+    _ident_cache[key] = (time.time(), d)
+    return d
+
+
+def ident_live(pid):
+    c = live_conns.get(pid) or {}
+    return ident_for(c.get('info', {}).get('cwd') or str(HOME), c.get('n'))
+
+
+def ident_bot(name):
+    s = state['sessions'].get(name, {})
+    names = list(state['sessions'])
+    n = 20 + (names.index(name) if name in names else 0)
+    return ident_for(s.get('cwd') or cfg['default_cwd'], n, tag=name)
+
+
+def head_html(idn, extra=''):
+    tail = ' · '.join(x for x in [('⎇ ' + idn['branch']) if idn.get('branch') else '',
+                                  f"C{idn['n']}" if idn.get('n') and idn['n'] < 20 else idn.get('tag', '')] if x)
+    return f"{idn['dot']} <b>{esc(idn['project'])}</b>" + (f'  <code>{esc(tail)}</code>' if tail else '') + extra
+
+
+def ident_meta(idn):
+    return [idn['project']] + ([idn['branch']] if idn.get('branch') else []) + \
+        ([f"C{idn['n']}"] if idn.get('n') and idn['n'] < 20 else ([idn['tag']] if idn.get('tag') else []))
+
+
+# ---------------- stored documents (for "Read as text" / "PDF" buttons) ----------------
+DOCS = BASE / 'docs'          # token.json: markdown + identity, so buttons survive restarts
+
+
+def keep_doc(md, idn=None, footer=None):
+    tok = secrets.token_hex(5)
+    DOCS.mkdir(exist_ok=True)
+    (DOCS / f'{tok}.json').write_text(json.dumps({'md': md, 'idn': idn, 'footer': footer}))
+    for f in sorted(DOCS.glob('*.json'), key=lambda x: x.stat().st_mtime)[:-200]:
+        f.unlink()
+    return tok
+
+
+def load_doc(tok):
+    if not re.fullmatch(r'\w+', tok or ''):
+        return None
+    try:
+        return json.loads((DOCS / f'{tok}.json').read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def keep_text(md):
-    tok = secrets.token_hex(4)
-    text_store[tok] = md
-    while len(text_store) > 100:
-        text_store.pop(next(iter(text_store)))
-    return {'inline_keyboard': [[{'text': '📝 Text', 'callback_data': f't:{tok}'}]]}
+    return {'inline_keyboard': [[{'text': 'Text version', 'callback_data': f't:{keep_doc(md)}'}]]}
 
 
 def md_segments(md):
@@ -335,63 +410,265 @@ def png_height(path):
     return int(r.stdout) if r.stdout.strip().isdigit() else 0
 
 
-def plain_preview(md, n=600):
-    t = re.sub(r'```.*?```', '[code]', md, flags=re.S)
-    t = re.sub(r'^\s*\|.*$', '', t, flags=re.M)
-    t = re.sub(r'[*_`#>]+', '', t)
-    t = re.sub(r'\n{3,}', '\n\n', t).strip()
-    return t if len(t) <= n else t[:n].rsplit(' ', 1)[0] + '…'
-
-
 def send_png(chat, png, caption_html=None, markup=None, **kw):
     try:
-        doc = png_height(png) > 4200          # very tall: send as a file so it stays sharp
-        return tg.send_photo(chat, png, caption_html, as_document=doc,
-                             reply_markup=markup, **kw)
+        doc = png_height(png) > 4200
+        return tg.send_photo(chat, png, caption_html, as_document=doc, reply_markup=markup, **kw)
     finally:
         shutil.rmtree(os.path.dirname(png), ignore_errors=True)
 
 
-def smart_send(chat, md, header='', footer=None, mode=None, **kw):
-    """Claude's text -> Telegram, choosing the format by rules (no LLM):
-    plain chat stays text; wide tables become images in place; long structured documents become one
-    rendered page (with a 📝 Text button). header = bold label line, footer = status bar."""
+def plain(md):
+    t = re.sub(r'```.*?```', '', md, flags=re.S)
+    t = re.sub(r'`([^`]*)`', r'\1', t)
+    t = re.sub(r'\*\*(.+?)\*\*|\*(.+?)\*', lambda m: m.group(1) or m.group(2), t)
+    t = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', t)
+    return re.sub(r'\s+', ' ', t).strip()
+
+
+def md_outline(md):
+    title, rest = pages.split_title(md.strip())
+    para = ''
+    for block in re.split(r'\n\s*\n', rest):
+        b = block.strip()
+        if b and not b.startswith(('#', '```', '|', '>', '-', '*')) and not re.match(r'\d+[.)]\s', b):
+            para = plain(b); break
+    heads = [plain(re.sub(r'^\d+[.)]\s+', '', h)) for h in re.findall(r'^##\s+(.+)$', rest, re.M)]
+    return title, para, heads
+
+
+def is_big(md):
+    code_lines = sum(b.count('\n') for b in re.findall(r'```.*?```', md, re.S))
+    return utf16_len(md) > 3000 or code_lines > 45 or (code_lines > 25 and utf16_len(md) > 1800)
+
+
+def send_report(chat, md, idn, footer=None, **kw):
+    """Big content: a structured summary card, a swipeable album of phone pages, a PDF on demand."""
+    tg.call('sendChatAction', http_timeout=10, chat_id=chat, action='upload_photo')
+    pgs, overflow, _, d = pages.build_report(md, ident_meta(idn), idn['acc'], footer=footer or '', pdf=False)
+    if not pgs:
+        shutil.rmtree(d, ignore_errors=True)
+        return None
+    title, para, heads = md_outline(md)
+    tok = keep_doc(md, idn, footer)
+    body = head_html(idn) + '\n\n'
+    if title:
+        body += f'<b>{esc(plain(title))}</b>\n'
+    if para:
+        body += esc(para[:420] + ('…' if len(para) > 420 else '')) + '\n'
+    if heads:
+        rows = [f'{i:02d}  {h[:30] + ("…" if len(h) > 30 else "")}' for i, h in enumerate(heads[:12], 1)]
+        body += '\n<pre>Contents\n' + esc('\n'.join(rows)) + '</pre>\n'
+    pages_note = f'{len(pgs)} page{"s" if len(pgs) != 1 else ""} below' + (' · continues in the PDF' if overflow else '')
+    body += f'<i>{pages_note}</i>'
+    if footer:
+        body += '\n' + foot_html(footer)
+    kb = {'inline_keyboard': [[{'text': 'Text version', 'callback_data': f't:{tok}'},
+                               {'text': 'PDF', 'callback_data': f'P:{tok}'}]]}
+    mid = tg.send_html(chat, body, reply_markup=kb, **kw)
+    tg.send_album(chat, pgs, reply_to_message_id=mid, disable_notification='true')
+    shutil.rmtree(d, ignore_errors=True)
+    return [mid] if mid else None
+
+
+def smart_send(chat, md, header='', footer=None, mode=None, idn=None, **kw):
+    """Claude's text -> Telegram, by rules (no LLM):
+       normal replies: native text under a project/branch header (code stays copyable, highlighted);
+       big replies (long, or lots of code): summary card + phone pages album + PDF;
+       wide tables: rendered in place as an image."""
     md = (md or '').strip() or '(empty)'
     mode = mode if mode in ('auto', 'text', 'image') else cfg.get('images', 'auto')
     fh = foot_html(footer)
+    hh = head_html(idn) if idn else (f'<b>{esc(header.strip(" *"))}</b>' if header.strip() else None)
     if mode != 'text' and render.available():
+        if idn and (mode == 'image' or is_big(md)):
+            ids = send_report(chat, md, idn, footer, **kw)
+            if ids:
+                return ids
         segs = md_segments(md)
-        heads = len(re.findall(r'^#{1,4} ', md, re.M))
-        long_doc = utf16_len(md) > 2800 and (heads >= 2 or any(k == 'table' for k, _ in segs) or md.count('```') >= 4)
-        if mode == 'image' or long_doc:
-            tg.call('sendChatAction', http_timeout=10, chat_id=chat, action='upload_photo')
-            png = render.render_markdown(md, footer=footer)
-            if png:
-                cap = (f'<b>{esc(header.strip(" *"))}</b>\n' if header.strip() else '') + esc(plain_preview(md))
-                if fh:
-                    cap += '\n' + fh
-                mid = send_png(chat, png, cap, keep_text(md), **kw)
-                if mid:
-                    return [mid]
-        elif any(k == 'table' and wide_table(v) for k, v in segs):
+        if any(k == 'table' and wide_table(v) for k, v in segs):
             ids, first = [], True
             for i, (k, v) in enumerate(segs):
                 last = i == len(segs) - 1
                 if k == 'table' and wide_table(v):
-                    png = render.render_markdown(v)
-                    if png:
-                        cap = (f'<b>{esc(header.strip(" *"))}</b>' if first and header.strip() else '')
-                        if last and fh:
-                            cap = (cap + '\n' if cap else '') + fh
-                        mid = send_png(chat, png, cap or None, keep_text(v), **kw)
+                    pgs, _, _, d = pages.build_report(v, [], (idn or {}).get('acc', pages.accent(1)),
+                                                      kicker='Table', pdf=False)
+                    if pgs:
+                        cap = '\n'.join(x for x in [hh if first else None, fh if last else None] if x) or None
+                        mid = tg.send_album(chat, pgs, cap, **kw) if len(pgs) > 1 else \
+                            tg.send_photo(chat, pgs[0], cap, reply_markup=keep_text(v), **kw)
+                        shutil.rmtree(d, ignore_errors=True)
                         if mid:
                             ids.append(mid); first = False
                             continue
-                ids += tg.send(chat, (header if first else '') + v, footer_html=fh if last else None, **kw)
+                ids += tg.send(chat, v, header_html=hh if first else None, footer_html=fh if last else None, **kw)
                 first = False
             if ids:
                 return ids
-    return tg.send(chat, header + md, footer_html=fh, **kw)
+    return tg.send(chat, md, header_html=hh, footer_html=fh, **kw)
+
+
+# ---------------- code review on the phone (/diff) ----------------
+reviews = {}         # token -> review state
+
+
+def review_open(chat, cwd, scope='work', idn=None, files=None, label=None, mid=None):
+    """Open (or re-open into mid) the review panel for cwd/scope, or for a given file list (this turn)."""
+    idn = idn or ident_for(cwd)
+    if files is None:
+        data = gitview.collect(cwd, scope)
+        if data.get('error'):
+            txt = head_html(idn) + f'\n\n<b>No diff</b>: {esc(data["error"])}'
+            return tg.edit_html(chat, mid, txt) if mid else tg.send_html(chat, txt)
+        files, label, patch = data['files'], data['label'], data['patch']
+    else:
+        patch = None
+    tok = secrets.token_hex(3)
+    reviews[tok] = {'chat': chat, 'cwd': cwd, 'scope': scope, 'files': files, 'label': label or scope,
+                    'patch': patch, 'idn': idn, 'mid': mid, 'f': None, 'p': 0, 't': time.time()}
+    for k in [k for k, v in reviews.items() if time.time() - v['t'] > 6 * 3600]:
+        reviews.pop(k, None)
+    review_show(tok)
+    return tok
+
+
+def review_overview(r):
+    files = r['files']
+    head = head_html(r['idn']) + f"\n<b>{esc(r['label'])}</b>"
+    if not files:
+        return head + '\n\n<i>Nothing changed.</i>', None
+    start = r.get('fp', 0) * 10
+    body = head + '\n<pre>Changes\n' + esc(gitview.stat_table(files, width=34, limit=10, start=start)) + '</pre>'
+    return body, None
+
+
+def short_name(n, w=18):
+    if len(n) <= w:
+        return n
+    stem, ext = os.path.splitext(n)
+    return stem[:max(4, w - len(ext) - 1)] + '…' + ext[:6]
+
+
+def review_kb(tok):
+    r = reviews[tok]
+    b = lambda t, d: {'text': t, 'callback_data': f'r:{tok}:{d}'}  # noqa: E731
+    rows = []
+    if r['f'] is None:
+        start = r.get('fp', 0) * 10
+        names = [b(f"{i + 1}  {short_name(os.path.basename(f['path']))}", f'f{i}')
+                 for i, f in enumerate(r['files']) if start <= i < start + 10]
+        rows += [names[i:i + 2] for i in range(0, len(names), 2)]
+        npg = (len(r['files']) + 9) // 10
+        if npg > 1:
+            rows.append([b('‹ Files', 'lp'), b(f"{r.get('fp', 0) + 1} / {npg}", 'nop'), b('Files ›', 'ln')])
+        if r['scope'] != 'turn':
+            rows.append([b(('● ' if r['scope'] == s else '') + n, f's{s}') for s, n in
+                         (('work', 'Uncommitted'), ('branch', 'Branch'), ('last', 'Last commit'))])
+        if r['files']:
+            rows.append([b('Pages', 'img'), b('PDF', 'pdf'), b('.patch', 'patch')])
+    else:
+        f = r['files'][r['f']]
+        npg = len(gitview.pages_for(f))
+        nav = []
+        if npg > 1:
+            nav = [b('‹', 'pp'), b(f"{r['p'] + 1} / {npg}", 'nop'), b('›', 'pn')]
+        rows.append(nav) if nav else None
+        rows.append([b('‹ File', 'fp'), b('All files', 'ov'), b('File ›', 'fn')])
+        rows.append([b('Pages for this file', 'img1')])
+    return {'inline_keyboard': [x for x in rows if x]}
+
+
+def review_file_html(r):
+    f = r['files'][r['f']]
+    pgs = gitview.pages_for(f)
+    r['p'] = max(0, min(r['p'], len(pgs) - 1))
+    lang = gitview.lang_of(f['path'])
+    nums = f"+{f['add']} −{f['dele']}"
+    head = head_html(r['idn']) + f"\n<b>{esc(r['label'])}</b> · file {r['f'] + 1} of {len(r['files'])}"
+    title = f"\n<code>{esc(f['status'])}  {esc(f['path'])}</code>  <b>{nums}</b>" + (f'  · {esc(lang)}' if lang else '')
+    return head + title + f'\n<pre><code class="language-diff">{esc(pgs[r["p"]])}</code></pre>'
+
+
+def review_show(tok):
+    r = reviews[tok]
+    html_ = review_overview(r)[0] if r['f'] is None else review_file_html(r)
+    kb = review_kb(tok)
+    if r['mid']:
+        tg.edit_html(r['chat'], r['mid'], html_, reply_markup=kb)
+    else:
+        r['mid'] = tg.send_html(r['chat'], html_, reply_markup=kb)
+
+
+def review_pages(tok, only=None):
+    r = reviews[tok]
+    files = [r['files'][only]] if only is not None else r['files']
+    tg.call('sendChatAction', http_timeout=10, chat_id=r['chat'], action='upload_photo')
+    title = files[0]['path'] if only is not None else r['label']
+    pgs, overflow, pdf, d = pages.build_diff(files, ident_meta(r['idn']), r['idn']['acc'], title, pdf=False)
+    if pgs:
+        cap = head_html(r['idn']) + f"\n{esc(title)}" + ('\n<i>continues in the PDF</i>' if overflow else '')
+        tg.send_album(r['chat'], pgs, cap, reply_to_message_id=r['mid'], disable_notification='true')
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def review_pdf(tok):
+    r = reviews[tok]
+    tg.call('sendChatAction', http_timeout=10, chat_id=r['chat'], action='upload_document')
+    _, _, pdf, d = pages.build_diff(r['files'], ident_meta(r['idn']), r['idn']['acc'], r['label'])
+    if pdf:
+        tg.call('sendDocument', http_timeout=300, files={'document': (os.path.basename(pdf), open(pdf, 'rb').read())},
+                chat_id=r['chat'], caption=head_html(r['idn']) + f"\n{esc(r['label'])}", parse_mode='HTML',
+                reply_to_message_id=r['mid'])
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def review_patch(tok):
+    r = reviews[tok]
+    patch = r.get('patch')
+    if not patch:
+        patch = ''.join(f"--- a/{f['path']}\n+++ b/{f['path']}\n" + ''.join(
+            h['header'] + '\n' + ''.join(f'{k}{t}\n' for k, _, _, t in h['lines']) for h in f['hunks'])
+            for f in r['files'])
+    name = re.sub(r'[^\w.-]+', '-', f"{r['idn']['project']}-{r['idn'].get('branch') or 'changes'}")[:60] + '.patch'
+    tg.call('sendDocument', http_timeout=120, files={'document': (name, patch.encode())}, chat_id=r['chat'],
+            reply_to_message_id=r['mid'])
+
+
+def review_callback(cq, tok, act, ack):
+    r = reviews.get(tok)
+    if not r:
+        ack('This review has expired. Use /diff'); return
+    r['t'] = time.time()
+    if act == 'nop':
+        ack(); return
+    if act.startswith('f') and act[1:].isdigit():
+        r['f'], r['p'] = int(act[1:]), 0
+    elif act == 'ov':
+        if isinstance(r.get('f'), int):
+            r['fp'] = r['f'] // 10                 # back to the list page holding this file
+        r['f'] = None
+    elif act in ('ln', 'lp'):
+        npg = (len(r['files']) + 9) // 10
+        r['fp'] = (r.get('fp', 0) + (1 if act == 'ln' else -1)) % max(1, npg)
+    elif act in ('fn', 'fp') and r['f'] is not None:
+        r['f'], r['p'] = (r['f'] + (1 if act == 'fn' else -1)) % len(r['files']), 0
+    elif act in ('pn', 'pp'):
+        r['p'] += 1 if act == 'pn' else -1
+    elif act.startswith('s'):
+        ack('Loading…')
+        review_open(r['chat'], r['cwd'], act[1:], r['idn'], mid=r['mid'])
+        if r['scope'] != 'turn':
+            reviews.pop(tok, None)
+        return
+    elif act in ('img', 'img1'):
+        ack('Rendering pages…')
+        review_pages(tok, r['f'] if act == 'img1' else None); return
+    elif act == 'pdf':
+        ack('Building PDF…'); review_pdf(tok); return
+    elif act == 'patch':
+        ack(); review_patch(tok); return
+    ack()
+    review_show(tok)
 
 
 # ---------------- screenshots ----------------
@@ -430,11 +707,15 @@ def send_mac_screenshot(chat, arg=''):
 
 # ---------------- activity message (edited in place) ----------------
 class Activity:
-    """One Telegram message per stretch of tool calls, edited in place as Claude works."""
+    """One Telegram message per turn, edited in place: a monospace "terminal card" of every tool call,
+    then a Done state with the files changed and a Review button."""
+    W = 34                                       # monospace columns that fit a phone bubble
 
-    def __init__(self, chat, label, footer_fn=None):
-        self.chat, self.label, self.footer_fn = chat, label, footer_fn
-        self.tools = []                 # [id, name, brief, state]
+    def __init__(self, chat, label, footer_fn=None, idn_fn=None, review_cwd=None, changes=None):
+        self.chat, self.label, self.footer_fn, self.idn_fn = chat, label, footer_fn, idn_fn
+        self.review_cwd = review_cwd
+        self.tools = []                 # [id, name, brief, state, add, dele]
+        self.changes = changes if changes is not None else {}   # whole turn: path -> gitview file dict
         self.thinking = False
         self.start = time.time()
         self.mid = None
@@ -447,47 +728,98 @@ class Activity:
     def tool(self, tid, name, inp):
         if HIDDEN_TOOLS.search(name or ''):
             return
+        add = dele = None
+        if name in ('Edit', 'MultiEdit'):
+            edits = inp.get('edits') or [inp]
+            dele = sum((e.get('old_string') or '').count('\n') + 1 for e in edits if e.get('old_string'))
+            add = sum((e.get('new_string') or '').count('\n') + 1 for e in edits if e.get('new_string'))
+        elif name == 'Write':
+            add = (inp.get('content') or '').count('\n') + 1
         with self.lock:
-            self.tools.append([tid, name, brief(name, inp), 'run'])
+            self.tools.append([tid, name, brief(name, inp), 'run', add, dele])
             self.thinking = False
         self.flush()
 
-    def result(self, tid, is_error):
+    def result(self, tid, is_error, tur=None):
         with self.lock:
             for t in self.tools:
                 if t[0] == tid:
                     t[3] = 'err' if is_error else 'ok'
+                    if isinstance(tur, dict) and tur.get('filePath') and 'structuredPatch' in tur and not is_error:
+                        f = gitview.from_structured_patch(self.rel(tur['filePath']), tur.get('structuredPatch'))
+                        if tur.get('type') == 'create' or (t[1] == 'Write' and not tur.get('originalFile')):
+                            f['status'] = 'A'
+                            if not f['hunks'] and tur.get('content') is not None:
+                                f = gitview.parse(gitview_add_patch(self.rel(tur['filePath']), tur['content']))[0]
+                        t[4], t[5] = f['add'], f['dele']
+                        prev = self.changes.get(f['path'])
+                        if prev:
+                            prev['hunks'] += f['hunks']; prev['add'] += f['add']; prev['dele'] += f['dele']
+                        else:
+                            self.changes[f['path']] = f
         self.flush()
+
+    def rel(self, path):
+        root = ((self.idn_fn() if self.idn_fn else None) or {}).get('root') or self.review_cwd or ''
+        if root and path.startswith(root.rstrip('/') + '/'):
+            return path[len(root.rstrip('/')) + 1:]
+        if path.startswith(str(HOME) + '/'):
+            path = '~' + path[len(str(HOME)):]
+        parts = path.split('/')
+        return path if len(parts) <= 4 else '…/' + '/'.join(parts[-2:])
 
     def think(self):
         if not self.thinking:
             self.thinking = True
             self.flush()
 
+    def _row(self, name, b, st, add, dele):
+        icon = {'run': '●', 'ok': '✓', 'err': '✗'}[st]
+        tool = re.sub(r'^mcp__.+?__', '', name or '?')[:8]
+        nums = ''
+        if add or dele:
+            nums = ' ' + ' '.join(x for x in [f'+{add}' if add else '', f'−{dele}' if dele else ''] if x)
+        room = self.W - 2 - 9 - len(nums)
+        b = (b or '').replace(str(HOME), '~').replace('\n', ' ')
+        if '/' in b and ' ' not in b.strip():
+            b = gitview.left_trunc(b, room)
+        elif len(b) > room:
+            b = b[:room - 1] + '…'
+        return f'{icon} {tool:<8} {b}{nums}'
+
     def render(self, how=None):
         el = int(time.time() - self.start)
         el = el - el % 5 if how is None else el
         n = len(self.tools)
-        head = {None: '⚙️ <b>Working</b>', 'ok': '✅ <b>Done</b>', 'seg': '🔧', 'stop': '⏹ <b>Stopped</b>'}[how]
-        meta = [esc(self.label)] if self.label else []
-        if how != 'seg':
-            meta.append(f'{el // 60}:{el % 60:02d}')
-        if n:
-            meta.append(f'{n} tool' + ('s' if n != 1 else ''))
-        lines = [head + ' ' + ' · '.join(meta)]
-        if len(self.tools) > 8:
-            lines.append(f'<i>… {len(self.tools) - 8} earlier</i>')
-        for _, name, b, st in self.tools[-8:]:
-            icon = {'run': '⏳', 'ok': '✓', 'err': '✗'}[st]
-            b = b if len(b) <= 70 else b[:67] + '…'
-            lines.append(f'{icon} <b>{esc(tool_label(name))}</b>' + (f' <code>{esc(b)}</code>' if b else ''))
+        state_ = {None: '● Working', 'ok': '✓ Done', 'seg': '· Steps', 'stop': '■ Stopped'}[how]
+        top = ' · '.join([state_] + ([f'{el // 60}:{el % 60:02d}'] if how != 'seg' else []) +
+                         ([f'{n} tool' + ('s' if n != 1 else '')] if n else []))
+        rule = '─' * self.W
+        rows = [top, rule]
+        shown = self.tools[-10:]
+        if len(self.tools) > 10:
+            rows.append(f'  … {len(self.tools) - 10} earlier')
+        rows += [self._row(t[1], t[2], t[3], t[4], t[5]) for t in shown]
         if how is None and self.thinking:
-            lines.append('💭 <i>thinking…</i>')
+            rows.append('  thinking…')
+        if self.changes and how in ('ok', 'stop'):
+            ta = sum(f['add'] for f in self.changes.values())
+            td = sum(f['dele'] for f in self.changes.values())
+            k = len(self.changes)
+            rows += [rule, f"{k} file{'s' if k != 1 else ''} changed" + f'+{ta} −{td}'.rjust(
+                self.W - len(f"{k} file{'s' if k != 1 else ''} changed"))]
         if how in ('ok', 'stop') and self.footer_fn:
             f = self.footer_fn()
             if f:
-                lines.append(foot_html(f))
-        return '\n'.join(lines)
+                rows += [rule, f]
+        head = head_html(self.idn_fn()) if self.idn_fn else (f'<b>{esc(self.label)}</b>' if self.label else '')
+        return (head + '\n' if head else '') + '<pre>' + esc('\n'.join(rows)) + '</pre>'
+
+    def markup(self, how):
+        if how not in ('ok', 'stop') or not self.changes:
+            return None
+        idn = self.idn_fn() if self.idn_fn else ident_for(self.review_cwd or str(HOME))
+        return turn_review_kb(self.chat, idn, self.changes, self.review_cwd)
 
     def flush(self, how=None, force=False):
         with self.lock:
@@ -500,14 +832,16 @@ class Activity:
                     self.timer.daemon = True
                     self.timer.start()
                 return
-            html = self.render(how)
-            if html == self.last_html:
+            html_ = self.render(how)
+            if html_ == self.last_html:
                 return
-            self.last_html, self.last_edit = html, time.time()
+            self.last_html, self.last_edit = html_, time.time()
+            kb = self.markup(how)
+            extra = {'reply_markup': kb} if kb else {}
             if self.mid is None:
-                self.mid = tg.send_html(self.chat, html, disable_notification='true')
+                self.mid = tg.send_html(self.chat, html_, disable_notification='true', **extra)
             else:
-                tg.edit_html(self.chat, self.mid, html)
+                tg.edit_html(self.chat, self.mid, html_, **extra)
 
     def _timed(self):
         with self.lock:
@@ -520,6 +854,32 @@ class Activity:
             self.closed = True
             if self.timer:
                 self.timer.cancel()
+
+
+def turn_review_kb(chat, idn, changes, cwd=None):
+    tok = secrets.token_hex(3)
+    reviews[tok] = {'chat': chat, 'cwd': cwd or idn.get('cwd'), 'scope': 'turn', 'files': list(changes.values()),
+                    'label': 'Changes in this turn', 'patch': None, 'idn': idn, 'mid': None, 'f': None, 'p': 0,
+                    't': time.time()}
+    return {'inline_keyboard': [[{'text': 'Review changes', 'callback_data': f'r:{tok}:new'},
+                                 {'text': 'All uncommitted', 'callback_data': f'r:{tok}:swork'}]]}
+
+
+def changes_card(chat, idn, changes, cwd=None, footer=None):
+    """Turn summary when the turn ended on text (no open activity card)."""
+    if not changes:
+        return
+    body = head_html(idn) + '\n<pre>Changed in this turn\n' + esc(gitview.stat_table(list(changes.values()), width=34))
+    body += ('\n' + '─' * 34 + '\n' + esc(footer) if footer else '') + '</pre>'
+    tg.send_html(chat, body, reply_markup=turn_review_kb(chat, idn, changes, cwd), disable_notification='true')
+
+
+def gitview_add_patch(path, content):
+    lines = content.split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+    return (f'diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n'
+            f'@@ -0,0 +1,{len(lines)} @@\n' + ''.join('+' + l + '\n' for l in lines[:400]))
 
 
 # ---------------- headless permission socket ----------------
@@ -567,9 +927,9 @@ def handle_perm(conn):
             rows = [[{'text': '✅ Allow', 'callback_data': f'p:{rid}:y'}, {'text': '❌ Deny', 'callback_data': f'p:{rid}:n'}]]
             if key:
                 rows.append([{'text': f'✅ Always allow {key} in "{name}"', 'callback_data': f'p:{rid}:a'}])
-            ids = tg.send(chat, f'🔐 **[{name}] wants to use {tool}**\n```\n{permission_text(tool, inp)}\n```',
-                          reply_markup={'inline_keyboard': rows})
-            pending[rid]['msg_id'] = ids[0] if ids else None
+            pmid = tg.send_html(chat, perm_html(ident_bot(name), tool, '', permission_text(tool, inp), inp),
+                                reply_markup={'inline_keyboard': rows})
+            pending[rid]['msg_id'] = pmid
             ok = ev.wait(timeout=1800)
             d = pending.pop(rid, {}).get('decision') if ok else None
             if d in ('y', 'a'):
@@ -631,8 +991,10 @@ def run_turn(chat, name, prompt):
     threading.Thread(target=typing_loop, args=(chat, name), daemon=True).start()
     texts, result = [], None
     label = name if len(state['sessions']) > 1 else ''
-    ffn = lambda: status_footer(sess.get('session_id'), label)  # noqa: E731
-    act = Activity(chat, label, ffn)
+    ffn = lambda: status_footer(sess.get('session_id'), '', show_branch=False)  # noqa: E731
+    ifn = lambda: ident_bot(name)  # noqa: E731
+    turn_changes = {}
+    act = Activity(chat, label, ffn, idn_fn=ifn, review_cwd=cwd, changes=turn_changes)
     try:
         for line in p.stdout:
             try:
@@ -648,8 +1010,9 @@ def run_turn(chat, name, prompt):
                 for block in ev.get('message', {}).get('content', []):
                     if block.get('type') == 'text' and block.get('text', '').strip():
                         if act.tools:
-                            act.finish('seg'); act = Activity(chat, label, ffn)
-                        smart_send(chat, block['text'], footer=ffn())
+                            act.finish('seg'); act = Activity(chat, label, ffn, idn_fn=ifn, review_cwd=cwd,
+                                                              changes=turn_changes)
+                        smart_send(chat, block['text'], footer=ffn(), idn=ifn())
                         texts.append(block['text'])
                     elif block.get('type') == 'tool_use' and cfg.get('show_tools'):
                         act.tool(block.get('id'), block.get('name'), block.get('input', {}))
@@ -658,7 +1021,8 @@ def run_turn(chat, name, prompt):
             elif t == 'user':
                 for block in ev.get('message', {}).get('content', []) if isinstance(ev.get('message', {}).get('content'), list) else []:
                     if block.get('type') == 'tool_result':
-                        act.result(block.get('tool_use_id'), block.get('is_error'))
+                        act.result(block.get('tool_use_id'), block.get('is_error'),
+                                   ev.get('tool_use_result') or ev.get('toolUseResult'))
             elif t == 'result':
                 result = ev
                 if ev.get('session_id'):
@@ -667,13 +1031,16 @@ def run_turn(chat, name, prompt):
                     persist()
         p.wait()
         err = p.stderr.read().strip()
+        had_card = bool(act.tools)
         act.finish('stop' if p.returncode not in (0, None) else 'ok')
+        if turn_changes and not had_card:
+            changes_card(chat, ifn(), turn_changes, cwd, footer=ffn())
         if p.returncode not in (0, None) and not texts:
             tg.send(chat, f'⚠️ [{name}] Claude exited with code {p.returncode}\n```\n{err[-1500:]}\n```')
         elif result and result.get('is_error'):
             tg.send(chat, f'⚠️ [{name}] {result.get("result") or result.get("subtype")}')
         elif not texts and result and result.get('result'):
-            smart_send(chat, result['result'], footer=ffn())
+            smart_send(chat, result['result'], footer=ffn(), idn=ifn())
     finally:
         running.pop(name, None)
 
@@ -870,6 +1237,7 @@ class Mirror(threading.Thread):
         self.status = None
         self.last_typing = 0
         self.typed = []                 # [(text, ts)] typed into the terminal from the phone
+        self.turn_changes = {}          # files changed this turn (kept across activity cards)
 
     def alive(self):
         c = live_conns.get(self.pid)
@@ -934,19 +1302,26 @@ class Mirror(threading.Thread):
             self.act.flush()
 
     def footer(self):
-        return status_footer(self.sid or live_sid(self.pid), self.label)
+        return status_footer(self.sid or live_sid(self.pid), '', show_branch=False)
+
+    def idn(self):
+        return ident_live(self.pid)
 
     def activity(self):
         if not self.act and watched(self.pid, self.origin):
-            self.act = Activity(self.chat, self.label, self.footer)  # label = C2
+            self.act = Activity(self.chat, self.label, self.footer, idn_fn=self.idn, changes=self.turn_changes)
         return self.act
 
     def end_turn(self, how):
+        had_card = self.act is not None and bool(self.act.tools)
         if self.act:
             self.act.finish(how)
             self.act = None
+        if self.turn_changes and not had_card and how == 'ok' and watched(self.pid, self.origin):
+            changes_card(self.chat, self.idn(), self.turn_changes, footer=self.footer())
+        self.turn_changes = {}
         if self.origin == 'telegram' and not self.replied and self.last_text and how == 'ok':
-            smart_send(self.chat, self.last_text, footer=self.footer())
+            smart_send(self.chat, self.last_text, footer=self.footer(), idn=self.idn())
         self.origin, self.replied, self.last_text = None, False, None
 
     def prompt(self, text, channel=False):
@@ -954,7 +1329,8 @@ class Mirror(threading.Thread):
         if '<local-command-stdout>' in s:
             out = strip_ansi(re.sub(r'</?local-command-std(out|err)>', '', s)).strip()
             if out and watched(self.pid, self.origin or 'mac'):
-                tg.send_html(self.chat, f'<pre>{esc(out[-3500:])}</pre>', disable_notification='true')
+                tg.send_html(self.chat, head_html(self.idn()) + f'\n<pre>{esc(out[-3500:])}</pre>',
+                             disable_notification='true')
             return
         if s.startswith('[Request interrupted'):
             self.end_turn('stop')
@@ -978,8 +1354,8 @@ class Mirror(threading.Thread):
         else:
             self.origin = 'mac'
             if watched(self.pid, 'mac'):
-                head = f'⌨️ <b>Mac</b>' + (f' · {esc(self.label)}' if self.label else '')
-                tg.send_html(self.chat, f'{head}\n{esc(shown[:700])}', disable_notification='true')
+                tg.send_html(self.chat, head_html(self.idn(), '  <i>typed on the Mac</i>') +
+                             f'\n<blockquote>{esc(shown[:700])}</blockquote>', disable_notification='true')
 
     def say(self, text):
         self.last_text = text
@@ -987,7 +1363,7 @@ class Mirror(threading.Thread):
             return
         if self.act:
             self.act.finish('seg'); self.act = None
-        smart_send(self.chat, text, footer=self.footer(), disable_notification='true')
+        smart_send(self.chat, text, footer=self.footer(), idn=self.idn(), disable_notification='true')
 
     def process(self, d):
         if d.get('isSidechain'):
@@ -1001,7 +1377,7 @@ class Mirror(threading.Thread):
                 for b in content:
                     if b.get('type') == 'tool_result':
                         if self.act:
-                            self.act.result(b.get('tool_use_id'), b.get('is_error'))
+                            self.act.result(b.get('tool_use_id'), b.get('is_error'), d.get('toolUseResult'))
                     elif b.get('type') == 'text':
                         texts.append(b.get('text', ''))
                 if not texts:
@@ -1104,8 +1480,8 @@ def handle_live(conn):
                     if str(m.get('reply_to') or '').isdigit():
                         kw['reply_to_message_id'] = int(m['reply_to'])
                     if (m.get('text') or '').strip():
-                        ids = smart_send(chat, m['text'], footer=status_footer(live_sid(pid), short_label(pid)),
-                                         mode=m.get('format'), **kw)
+                        ids = smart_send(chat, m['text'], footer=status_footer(live_sid(pid), '', show_branch=False),
+                                         mode=m.get('format'), idn=ident_live(pid), **kw)
                         if not ids:
                             err = 'Telegram rejected the message'
                     if m.get('file_path'):
@@ -1140,9 +1516,8 @@ def handle_live(conn):
                         rows[0].append({'text': '🖥', 'callback_data': f'S:{pid}'})
                     body = (m.get('description') or '').strip()
                     prev = (m.get('input_preview') or '').strip()
-                    lbl = live_label(pid)
-                    tg.send(chat, f'🔐 **{lbl} wants to use {m.get("tool_name")}**\n' + (body + '\n' if body else '')
-                            + (f'```\n{prev}\n```' if prev else ''), reply_markup={'inline_keyboard': rows})
+                    tg.send_html(chat, perm_html(ident_live(pid), m.get('tool_name'), body, prev),
+                                 reply_markup={'inline_keyboard': rows})
     except OSError:
         pass
     finally:
@@ -1269,7 +1644,7 @@ def live_target(chat, token=''):
 # ---------------- commands ----------------
 HELP = """**Claude Code on Telegram**
 
-**Live sessions** (full terminal; start on the Mac with `ct` — short for `ctg run` — or here with /new)
+**Live sessions** (start on the Mac with `ct` — short for `ctg run` — or here with /new for the full terminal)
 /new `name [folder]` — start a new Claude Code session
 /sessions — everything running · /use `C2` — switch
 /screen — live terminal with a keypad (answer dialogs, menus)
@@ -1282,6 +1657,7 @@ Any other `/command` (`/compact`, `/model`, `/clear`, `/context`…) runs in the
 `@C2 message` — send to a session without switching
 
 **Images** (rendered on the Mac, no extra tokens)
+/diff `[work|branch|last]` — review code changes: file list, coloured diffs, pages, PDF, .patch
 /shot — the terminal as an image · /mac `[2|file]` — screenshot of the Mac screen
 /images `auto|text|image` — auto turns wide tables and long documents into images (📝 Text button keeps the text)
 /footer `on|full|off` — status bar under messages (compact: model · ctx · 5h usage; full adds branch, effort, week, reset, mode)
@@ -1293,6 +1669,7 @@ Any other `/command` (`/compact`, `/model`, `/clear`, `/context`…) runs in the
 **Files**: send photos/files (saved to the bridge inbox, path passed to Claude) · /get `path`"""
 
 LIVE_OWN = {'start', 'help', 'sessions', 'use', 'new', 'bot', 'local', 'attach', 'get', 'tools', 'mirror', 'screen',
+            'diff', 'review', 'changes',
             'type', 'kb', 'esc', 'keys', 'kill', 'stop', 'pair', 'status', 'shot', 'mac', 'images', 'footer'}
 
 
@@ -1343,7 +1720,7 @@ def sessions_view(chat):
             st = registry(pid).get('status', '?')
             mark = '▶' if name == f'live:{pid}' else '•'
             icon = {'busy': '⚙️', 'idle': '💤'}.get(st, '•')
-            lines.append(f"{mark} **C{c['n']}** {live_label(pid)} {icon}{'' if c.get('t') else ' (chat only)'}\n"
+            lines.append(f"{mark} **C{c['n']}** {live_label(pid)} {icon}{'' if c.get('t') else ' · chat'}\n"
                          f"    `{c['info'].get('cwd', '').replace(str(HOME), '~')}`")
             row = [{'text': f"▶ C{c['n']}", 'callback_data': f'u:{pid}'}]
             if c.get('t'):
@@ -1386,7 +1763,7 @@ def handle_command(chat, text):
     if is_live and cmd not in LIVE_OWN:                   # Claude Code's own slash commands
         pid, t = live_target(chat)
         if not t:
-            tg.send(chat, 'That session runs without tmux, so slash commands can\'t reach it. Restart it with `ct`.'); return
+            tg.send(chat, 'Slash commands need terminal access. This session runs in your Mac terminal; start one with /new (or `ct --tmux` on the Mac) to drive it from here.'); return
         term.type_text(t, text)
         note_typed(pid, text)
         tg.send(chat, f'⌨️ `{text[:60]}` → C{live_conns[pid]["n"]}', disable_notification='true')
@@ -1424,7 +1801,7 @@ def handle_command(chat, text):
     elif cmd == 'screen':
         pid, t = live_target(chat, a1)
         if not t:
-            tg.send(chat, 'No live session with a terminal. Start one with /new or `ct` on the Mac.'); return
+            tg.send(chat, 'This needs a session with terminal access: start one with /new, or `ct --tmux` on the Mac.'); return
         open_screen(chat, t, live_label(pid), pid)
     elif cmd in ('type', 'kb'):
         pid, t = live_target(chat, a1)
@@ -1439,7 +1816,7 @@ def handle_command(chat, text):
     elif cmd in ('esc', 'stop') and is_live:
         pid, t = live_target(chat, a1)
         if not t:
-            tg.send(chat, 'That session has no terminal access (start it with `ct`).'); return
+            tg.send(chat, 'That session runs in your Mac terminal, so it has no remote keys. Use /new (or `ct --tmux`) for that.'); return
         term.keys(t, 'Escape')
         tg.send(chat, '⏹ Esc sent', disable_notification='true')
     elif cmd == 'esc':
@@ -1458,6 +1835,18 @@ def handle_command(chat, text):
         tg.send(chat, f'End **C{live_conns[pid]["n"]}** {live_label(pid)}? (its conversation can be reopened with /attach)',
                 reply_markup={'inline_keyboard': [[{'text': '⏻ End session', 'callback_data': f'k:{pid}'},
                                                    {'text': 'Cancel', 'callback_data': 'noop'}]]})
+    elif cmd in ('diff', 'review', 'changes'):
+        scope = {'': 'work', 'work': 'work', 'branch': 'branch', 'last': 'last', 'staged': 'staged'}.get(a1)
+        if scope is None:
+            tg.send(chat, 'Usage: /diff `[work|branch|last|staged]` · work = uncommitted (default), '
+                          'branch = everything on this branch vs main'); return
+        if is_live and name[5:] in live_conns:
+            idn = ident_live(name[5:])
+        elif not is_live:
+            idn = ident_bot(name)
+        else:
+            idn = ident_for(cfg['default_cwd'])
+        review_open(chat, idn['cwd'], scope, idn)
     elif cmd == 'shot':
         pid, t = live_target(chat, a1)
         if not t:
@@ -1736,12 +2125,35 @@ def handle_callback(cq):
             screen_refresh(tok); screen_live(tok, 45)
             return
         ack(); return
-    m = re.match(r'^t:(\w+)$', data)                       # image -> text version
+    m = re.match(r'^t:(\w+)$', data)                       # report/image -> native text version
     if m:
-        md = text_store.get(m.group(1))
-        ack(None if md else 'No longer available')
-        if md:
-            tg.send(chat, md)
+        dd = load_doc(m.group(1))
+        ack(None if dd else 'No longer available')
+        if dd:
+            tg.send(chat, dd['md'], header_html=head_html(dd['idn']) if dd.get('idn') else None)
+        return
+    m = re.match(r'^P:(\w+)$', data)                       # report -> PDF
+    if m:
+        dd = load_doc(m.group(1))
+        if not dd:
+            ack('No longer available'); return
+        ack('Building PDF…')
+        tg.call('sendChatAction', http_timeout=10, chat_id=chat, action='upload_document')
+        idn = dd.get('idn') or ident_for(cfg['default_cwd'])
+        pdf, d = pages.report_pdf(dd['md'], ident_meta(idn), idn.get('acc', pages.accent(1)), footer=dd.get('footer') or '')
+        if pdf:
+            tg.call('sendDocument', http_timeout=300, files={'document': (os.path.basename(pdf), open(pdf, 'rb').read())},
+                    chat_id=chat, reply_to_message_id=mid)
+        else:
+            tg.send(chat, 'PDF rendering failed (needs Google Chrome).')
+        shutil.rmtree(d, ignore_errors=True)
+        return
+    m = re.match(r'^r:(\w+):(\w+)$', data)                 # code review panel
+    if m:
+        tok, act = m.groups()
+        if act == 'new' and tok in reviews:
+            ack(); reviews[tok].update(mid=None, f=None, p=0); review_show(tok); return
+        review_callback(cq, tok, act, ack)
         return
     m = re.match(r'^S:(\d+)$', data)                      # open screen
     if m:
@@ -1802,7 +2214,7 @@ def main():
         ('esc', 'interrupt Claude'), ('new', 'new session: /new name [folder]'), ('use', 'switch: /use C2'),
         ('compact', 'Claude Code /compact'), ('model', 'Claude Code /model'), ('context', 'Claude Code /context'),
         ('clear', 'Claude Code /clear'), ('local', 'closed sessions'), ('attach', 'reopen a session'),
-        ('shot', 'terminal as an image'), ('mac', 'screenshot of the Mac'), ('images', 'auto|text|image'),
+        ('diff', 'review code changes'), ('shot', 'terminal as an image'), ('mac', 'screenshot of the Mac'), ('images', 'auto|text|image'),
         ('footer', 'status footer on|off'),
         ('kill', 'end the live session'), ('mirror', 'activity feed on|all|off'), ('get', 'get a file'),
         ('help', 'all commands')]])

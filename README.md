@@ -71,7 +71,8 @@ Claude Code's built-in [Remote Control](https://code.claude.com/docs/en/remote-c
 | Run **every** slash command, including terminal-only ones like `/resume` | most | ✓ |
 | **Start a session in any folder**, with nothing prepared on the Mac | only folders already serving | ✓ `/new` |
 | **Reopen any past conversation** | from the terminal | ✓ `/attach` |
-| Session **keeps running after you close the terminal** | goes offline | ✓ |
+| Session **keeps running after you close the terminal** | goes offline | ✓ (`/new`, `ct --tmux`) |
+| **Review code changes**: file list, coloured diffs, pages, PDF, `.patch` | diff pane | ✓ `/diff` |
 | Juggle **many sessions** from one chat (`@C2 …`) | session list | ✓ |
 | Rendered tables, **terminal and Mac screenshots**, pull any file (`/get`) | — | ✓ |
 | Works with **API keys, Bedrock, Vertex** or a custom base URL | claude.ai login only | ✓ |
@@ -85,10 +86,12 @@ Claude Code's built-in [Remote Control](https://code.claude.com/docs/en/remote-c
 | 🖥 **Live terminal** | `/screen` shows the real terminal and updates every 1.5 seconds. Its keypad has Esc, ↑ ↓, Enter, 1/2/3, Tab, Shift+Tab, Backspace and Ctrl+C, so you can answer any menu, permission prompt or plan approval. |
 | ⌨️ **Type into the prompt** | `/type` sends your messages to the terminal as keystrokes, exactly as if you were at the keyboard. Multi-line text works. |
 | ⚡ **Slash commands** | `/compact`, `/model`, `/clear`, `/context` and any other Claude Code command run in the session, and the screen opens so you see the result. |
-| 📋 **Activity feed** | Each task gets one message that updates in place: `⏳ Bash swift test` → `✓`, then `✅ Done · 1:20 · 7 tools`. Prompts typed on the Mac show up too. |
+| 📋 **Activity card** | Each task gets one monospace card that updates in place: every tool with `✓ ● ✗`, short paths and `+5 −2` for edits, then `✓ Done · 1:20 · 7 tools` with the files changed and a **Review changes** button. |
+| 🔍 **Code review** | `/diff` (uncommitted), `/diff branch` (vs main), `/diff last`: a file list you page through, each file as a red/green Telegram diff block paged with ‹ ›, plus GitHub-style **Pages**, a **PDF** and the **.patch**. |
+| 🎨 **Who said what** | Every message starts with the session's colour, project and branch: `● Claude Usage  ⎇ main · C1`. |
 | 💬 **Chat mode** | Message Claude like a teammate. It replies with `reply`, can edit its own messages to show progress, and reacts to yours. |
-| 🖼 **Images without the model** | Wide tables and long documents are rendered as images on your Mac by headless Chrome. `/shot` sends the terminal as a picture and `/mac` sends a screenshot. No extra tokens. |
-| 📊 **Status footer** | `C1 · Opus 5.5 · ctx 12% · 5h 18%` under each reply, built from the session transcript. |
+| 🖼 **Big answers, phone-sized** | Long or code-heavy replies arrive as a summary card, a swipeable album of phone pages (numbered sections, highlighted code, real diffs) and a PDF on request. Wide tables become images. All rendered on your Mac by headless Chrome: no extra tokens. `/shot` sends the terminal as a picture, `/mac` a screenshot. |
+| 📊 **Status footer** | `Opus 5.5 · ctx 12% · 5h 18%` under each reply, built from the session transcript. |
 | 🗂 **Many sessions** | Start sessions from the phone (`/new`), switch between them (`/use C2`), send to one without switching (`@C2 …`) and reopen old conversations (`/attach`). |
 | 🔐 **Permission relay** | Tool permission prompts arrive as ✅ / ❌ buttons. |
 | 📎 **Files both ways** | Send photos and files to Claude; get files back with `/get` or from Claude directly. |
@@ -131,6 +134,7 @@ Then, in any project:
 
 ```bash
 ct            # instead of `claude`. Same flags: ct --resume, ct -c, ct --model …
+ct --tmux     # also lets the phone see the screen and press keys (/screen, keypad, /type)
 ```
 
 On Telegram, send `/help`.
@@ -150,6 +154,7 @@ On Telegram, send `/help`.
 | `/compact` `/model` `/clear` … | Run a Claude Code command in the terminal (`//help` forces any command through) |
 | `/esc` | Interrupt Claude, like pressing Esc |
 | `/keys Down Down Enter` | Press any keys (tmux key names) |
+| `/diff [work\|branch\|last]` | Review code changes: files, coloured diffs, pages, PDF, `.patch` |
 | `/shot` | Send the terminal as an image |
 | `/mac [2\|file]` | Send a screenshot of the Mac (display 2, or full resolution as a file) |
 | `/sessions` | List sessions, with ▶ / 🖥 buttons |
@@ -167,7 +172,8 @@ Send a **photo or file** and it is saved on the Mac, and its path is passed to C
 ### On the Mac
 
 ```text
-ct [claude args]       start Claude Code connected to Telegram (= ctg run)
+ct [claude args]       start Claude Code connected to Telegram (= ctg run), natively in your terminal
+ct --tmux [args]       same, inside an invisible tmux: adds /screen, keypad, /type and slash commands from the phone
 ctg open [name]        list / reopen sessions running in the background
 ctg status             bridge, pairing and session overview
 ctg start | stop | restart
@@ -177,7 +183,7 @@ ctg doctor             check everything, with a fix for each problem
 ctg uninstall [--purge]
 ```
 
-Sessions keep running when you close the Terminal window, and stay reachable from your phone. `ctg open` brings them back. Inside a session, `Ctrl+]` then `d` leaves it running in the background. tmux uses `Ctrl+]` here because Claude Code uses `Ctrl+B`.
+`ct` runs Claude normally, so your terminal's own features (Warp blocks, native scrolling and selection) keep working. Sessions started with `ct --tmux` or from the phone (`/new`) run in tmux: they keep running when you close the window and stay reachable from your phone. `ctg open` brings them back. Inside a session, `Ctrl+]` then `d` leaves it running in the background. tmux uses `Ctrl+]` here because Claude Code uses `Ctrl+B`.
 
 ## How it works
 
@@ -191,7 +197,7 @@ flowchart LR
     B -.->|read| J[("session<br/>transcript")]
 ```
 
-- **`ct`** starts Claude Code inside an invisible tmux, together with a small [channel](https://docs.anthropic.com/en/docs/claude-code) MCP server. The channel delivers your Telegram messages into the session and gives Claude `reply`, `edit_message` and `react` tools.
+- **`ct`** starts Claude Code (inside an invisible tmux with `--tmux`, or for sessions started from the phone) together with a small [channel](https://docs.anthropic.com/en/docs/claude-code) MCP server. The channel delivers your Telegram messages into the session and gives Claude `reply`, `edit_message` and `react` tools.
 - **The bridge** is a single Python process with no third-party dependencies. It polls Telegram, routes messages, relays permission prompts and controls tmux for `/screen`, `/type`, the keypad and slash commands.
 - **The activity feed and footer** come from reading the session's transcript, the same file Claude Code writes. Nothing is added to Claude's context.
 - **Formatting follows fixed rules, not the model.** Normal replies stay copyable text. Tables with 4 or more columns, and long structured documents, are rendered to images by headless Chrome and ImageMagick.
@@ -243,7 +249,7 @@ No. Formatting, images, the activity feed and the footer are all done by the bri
 <details>
 <summary><b>A session shows "chat only"</b></summary>
 
-It was started without tmux, for example with plain `claude`. Exit it and run `ct --resume` to continue the same conversation with full control.
+It was started with plain `claude` (not connected) or with `ct` (connected, chat only). For the screen and keypad, exit it and run `ct --tmux --resume` to continue the same conversation with full control.
 </details>
 
 <details>

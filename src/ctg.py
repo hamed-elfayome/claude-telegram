@@ -2,7 +2,7 @@
 """ctg — Claude Code on Telegram.
 
   ctg setup              guided setup: bot token, pairing, background service, `ct` shortcut
-  ctg run [claude args]  start Claude Code connected to Telegram (shortcut: ct)
+  ctg run [--tmux] [claude args]  start Claude Code connected to Telegram (shortcut: ct)
   ctg open [name]        list / re-open sessions still running in the background
   ctg status | start | stop | restart | logs [-f]
   ctg pair               pair a (new) Telegram account
@@ -15,7 +15,7 @@ import getpass, json, os, platform, re, subprocess, sys, time, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import paths  # noqa: E402
 
-VERSION = '1.0.0-beta.1'
+VERSION = '1.0.0-beta.2'
 STATE = paths.STATE
 PLIST = paths.HOME / 'Library' / 'LaunchAgents' / f'{paths.LABEL}.plist'
 DOMAIN = f'gui/{os.getuid()}'
@@ -294,10 +294,15 @@ def cmd_run(args):
     if not paths.CLAUDE:
         die('Claude Code not found. Run: ctg doctor')
     env = dict(os.environ, TGBRIDGE_CHANNEL='1', CTG_HOME=str(STATE))
+    use_tmux = bool(args) and args[0] == '--tmux'
+    if use_tmux:
+        args = args[1:]
     argv = [paths.CLAUDE, *CHANNEL_ARGS, *args]
     if service_state()[0] != 'running':
         say(f'{Y}The Telegram bridge is not running — start it with `ctg start`.{X}')
-    if os.environ.get('TMUX') or os.environ.get('CT_NO_TMUX') or not paths.TMUX:
+    # Default: run natively in your terminal (keeps Warp/iTerm features, native scroll and selection).
+    # --tmux adds remote screen, keypad and typing from the phone.
+    if not use_tmux or os.environ.get('TMUX') or not paths.TMUX:
         os.execve(paths.CLAUDE, argv, env)
     slug = re.sub(r'[^A-Za-z0-9_-]', '-', os.path.basename(os.getcwd()))[:24].strip('-') or 'claude'
     os.execve(paths.TMUX, [paths.TMUX, '-L', paths.TMUX_SERVER, '-f', str(paths.CODE / 'tmux.conf'), 'new-session',

@@ -46,7 +46,7 @@ class TG:
         return {'ok': False, 'description': 'rate limited'}
 
     # ---- high level ----
-    def send(self, chat, text, md=True, footer_html=None, **kw):
+    def send(self, chat, text, md=True, footer_html=None, header_html=None, **kw):
         """Send text (Markdown by default), split safely; footer_html goes under the last part.
         Returns list of message ids ([] on failure)."""
         ids = []
@@ -55,7 +55,8 @@ class TG:
             last = n == len(chunks) - 1
             r = None
             if md:
-                h = md_to_html(chunk) + ('\n\n' + footer_html if last and footer_html else '')
+                h = (header_html + '\n\n' if n == 0 and header_html else '') + md_to_html(chunk) + \
+                    ('\n\n' + footer_html if last and footer_html else '')
                 r = self.call('sendMessage', chat_id=chat, text=h, parse_mode='HTML',
                               disable_web_page_preview='true', **kw)
             if not r or not r.get('ok'):
@@ -63,6 +64,8 @@ class TG:
                     self.log('html send failed, plain fallback:', r.get('description'))
                 if last and footer_html:
                     chunk += '\n\n' + strip_tags(footer_html)
+                if n == 0 and header_html:
+                    chunk = strip_tags(header_html) + '\n\n' + chunk
                 for part in split_plain(chunk):
                     r = self.call('sendMessage', chat_id=chat, text=part, disable_web_page_preview='true', **kw)
                     if r.get('ok'):
@@ -75,13 +78,26 @@ class TG:
         return ids
 
     def send_html(self, chat, html_text, **kw):
+        """Send HTML; if Telegram rejects it, log why and send the same content as plain text."""
         r = self.call('sendMessage', chat_id=chat, text=html_text, parse_mode='HTML', disable_web_page_preview='true', **kw)
+        if r.get('ok'):
+            return r['result']['message_id']
+        self.log('send_html rejected:', r.get('description'), '| head:', html_text[:120].replace('\n', ' '))
+        r = self.call('sendMessage', chat_id=chat, text=strip_tags(html_text)[:4000] or '(empty)',
+                      disable_web_page_preview='true', **kw)
+        if not r.get('ok'):
+            self.log('plain send also failed:', r.get('description'))
         return r['result']['message_id'] if r.get('ok') else None
 
     def edit_html(self, chat, mid, html_text, **kw):
         r = self.call('editMessageText', chat_id=chat, message_id=mid, text=html_text, parse_mode='HTML',
                       disable_web_page_preview='true', **kw)
-        return r.get('ok') or 'not modified' in (r.get('description') or '')
+        if r.get('ok') or 'not modified' in (r.get('description') or ''):
+            return True
+        self.log('edit_html rejected:', r.get('description'), '| head:', html_text[:120].replace('\n', ' '))
+        r = self.call('editMessageText', chat_id=chat, message_id=mid, text=strip_tags(html_text)[:4000] or '(empty)',
+                      disable_web_page_preview='true', **kw)
+        return bool(r.get('ok'))
 
     def edit(self, chat, mid, text, md=True, **kw):
         text = (text or '(empty)')
@@ -95,6 +111,24 @@ class TG:
         r = self.call('editMessageText', chat_id=chat, message_id=mid, text=text, disable_web_page_preview='true', **kw)
         ok = r.get('ok') or 'not modified' in (r.get('description') or '')
         return ok, None if ok else r.get('description')
+
+    def send_album(self, chat, paths, caption_html=None, **kw):
+        """Up to 10 images as one swipeable album. Returns first message id or None."""
+        media, files = [], {}
+        for i, p in enumerate(paths[:10]):
+            key = f'p{i}'
+            item = {'type': 'photo', 'media': f'attach://{key}'}
+            if i == 0 and caption_html:
+                item.update(caption=caption_html, parse_mode='HTML')
+            media.append(item)
+            files[key] = (os.path.basename(p), open(p, 'rb').read())
+        if len(media) == 1:
+            return self.send_photo(chat, paths[0], caption_html, **kw)
+        r = self.call('sendMediaGroup', http_timeout=300, files=files, chat_id=chat, media=media, **kw)
+        if not r.get('ok'):
+            self.log('album failed:', r.get('description'))
+            return None
+        return r['result'][0]['message_id']
 
     def send_photo(self, chat, path, caption_html=None, as_document=False, **kw):
         """Send an image file; tall/large images go as a document so Telegram doesn't blur them."""
